@@ -1,6 +1,6 @@
 from backend.retrieval.conversation_state import ConversationState, update_conversation_topic
 from backend.retrieval.query_resolver import resolve_search_query
-from backend.retrieval.retriever import retrieve_relevant_chunks
+from backend.retrieval.neon_retriever import retrieve_relevant_chunks
 from backend.retrieval.relevance_checker import is_agriculture_question
 from backend.generation.gemini_generator import generate_answer
 
@@ -142,12 +142,14 @@ class AgriGuideChat:
         print(f"\n[Search query]: {search_query}")
 
         # -------------------------------------------------------
-        # 4. Retrieve relevant agricultural information from Qdrant
+        # 4. Retrieve relevant agricultural information from Neon
         # -------------------------------------------------------
         retrieved_chunks = retrieve_relevant_chunks(
             search_query,
             top_k=5
         )
+        print(f"[Neon RAG] Retrieved chunks: {len(retrieved_chunks)}")
+
 
         # -------------------------------------------------------
         # 5. Generate answer using Gemini with language awareness

@@ -250,7 +250,7 @@ def generate_answer(
         Current user question.
 
     retrieved_chunks : list
-        Qdrant result points containing relevant agricultural chunks.
+        Neon result points containing relevant agricultural chunks.
 
     previous_interaction_id : str | None
         Previous Gemini interaction ID used for conversation continuity.
@@ -349,7 +349,7 @@ def generate_answer(
 
 
     print(
-        "\n[Search query sent to Qdrant was resolved externally]"
+        "\n[Search query resolved before Neon retrieval]"
     )
 
 
