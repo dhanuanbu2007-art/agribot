@@ -18,11 +18,15 @@ def get_connection():
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL is not set")
 
-    return psycopg.connect(
+    conn = psycopg.connect(
         DATABASE_URL,
         sslmode="require",
         connect_timeout=30
     )
+
+    register_vector(conn)
+
+    return conn
 
 
 
