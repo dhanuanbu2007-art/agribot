@@ -8,8 +8,18 @@ import Header from "./components/Header";
 import Sidebar from "./components/Sidebar";
 import ChatWindow from "./components/ChatWindow";
 import ChatInput from "./components/ChatInput";
-import { sendChatMessage, checkHealth, getHistory, saveHistory, deleteConversation } from "./services/api";
-
+import {
+  sendChatMessage,
+  checkHealth,
+  getHistory,
+  saveHistory,
+  deleteConversation,
+  getGmailAuthUrl,
+  getGmailStatus,
+  getGmailInbox,
+  sendGmailMessage,
+  disconnectGmail,
+} from "./services/api";
 import "./app.css";
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -40,6 +50,11 @@ export default function App() {
   // Auth
   const [user, setUser] = useState(null);
   const [authLoading, setAuthLoading] = useState(true);
+  // Gmail
+const [gmailConnected, setGmailConnected] = useState(false);
+const [gmailEmails, setGmailEmails] = useState([]);
+const [gmailLoading, setGmailLoading] = useState(false);
+const [gmailError, setGmailError] = useState("");
 
   // Conversations
   const [conversations, setConversations] = useState([]);
@@ -90,6 +105,9 @@ export default function App() {
         setConversations([]);
         setActiveConversationId(null);
         setHistoryLoaded(false);
+        setGmailConnected(false);
+        setGmailEmails([]);
+        setGmailError("");
       }
       
       setAuthLoading(false);
@@ -176,6 +194,48 @@ export default function App() {
   };
 
   // ── Send Message ──────────────────────────────────────────────────────────
+  const handleConnectGmail = async () => {
+    if (!user) return;
+    try {
+      const idToken = await user.getIdToken();
+      const data = await getGmailAuthUrl(idToken);
+      window.location.href = data.authorization_url;
+    } catch (error) {
+      console.error("Gmail connection error:", error);
+      alert(error.message);
+    }
+  };
+const handleLoadGmailInbox = async () => {
+  if (!user) return;
+
+  try {
+    setGmailLoading(true);
+    setGmailError("");
+
+    const idToken = await user.getIdToken();
+
+    const status = await getGmailStatus(idToken);
+    setGmailConnected(status.connected);
+
+    if (!status.connected) {
+      setGmailError("Please connect your Gmail account first.");
+      return;
+    }
+
+    const inbox = await getGmailInbox(idToken);
+
+    setGmailEmails(
+      inbox.messages || inbox.emails || []
+    );
+
+  } catch (error) {
+    console.error("Gmail inbox error:", error);
+    setGmailError(error.message);
+  } finally {
+    setGmailLoading(false);
+  }
+};
+
   const handleSendMessage = async (question) => {
     if (!question?.trim() || isSending) return;
     if (!user) return;
@@ -342,6 +402,88 @@ export default function App() {
           language={language}
           onLanguageChange={setLanguage}
         />
+        {/* Gmail Controls (authenticated view) */}
+        <div style={{ padding: "10px 20px" }}>
+          <div style={{ display: "flex", gap: "10px", alignItems: "center", flexWrap: "wrap" }}>
+            <button
+              type="button"
+              onClick={handleConnectGmail}
+              style={{
+                padding: "10px 18px",
+                backgroundColor: "#d93025",
+                color: "white",
+                border: "none",
+                borderRadius: "8px",
+                cursor: "pointer",
+                fontWeight: "bold",
+              }}
+            >
+              {gmailConnected ? "Reconnect Gmail" : "Connect Gmail"}
+            </button>
+            <button
+              type="button"
+              onClick={handleLoadGmailInbox}
+              disabled={gmailLoading}
+              className="gmail-button"
+              style={{
+                padding: "10px 18px",
+                backgroundColor: "#2e7d32",
+                color: "white",
+                border: "none",
+                borderRadius: "8px",
+                cursor: gmailLoading ? "not-allowed" : "pointer",
+                fontWeight: "bold",
+                opacity: gmailLoading ? 0.7 : 1,
+              }}
+            >
+              {gmailLoading ? "Loading Inbox..." : "View Gmail Inbox"}
+            </button>
+          </div>
+
+          {gmailError && (
+            <p style={{ color: "#c62828", marginTop: "8px", fontSize: "0.9rem" }}>
+              {gmailError}
+            </p>
+          )}
+
+          {gmailEmails.length > 0 && (
+            <div
+              className="gmail-inbox"
+              style={{
+                marginTop: "10px",
+                maxHeight: "220px",
+                overflowY: "auto",
+                border: "1px solid #d7e3d4",
+                borderRadius: "8px",
+                padding: "10px 14px",
+                backgroundColor: "#ffffff",
+              }}
+            >
+              {gmailEmails.map((email, index) => (
+                <div
+                  key={email.id || index}
+                  style={{
+                    padding: "8px 0",
+                    borderBottom: index < gmailEmails.length - 1 ? "1px solid #eef2ec" : "none",
+                  }}
+                >
+                  <strong>{email.subject || "(No subject)"}</strong>
+                  <p style={{ margin: "2px 0", fontSize: "0.85rem", color: "#4a5d47" }}>
+                    From: {email.from || "Unknown sender"}
+                  </p>
+                  {email.date && (
+                    <p style={{ margin: "2px 0", fontSize: "0.78rem", color: "#6c7e69" }}>
+                      {email.date}
+                    </p>
+                  )}
+                  {email.snippet && (
+                    <p style={{ margin: "4px 0 0", fontSize: "0.85rem" }}>{email.snippet}</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
 
         {/* Chat Window (messages or welcome) */}
         <div className="agriguide-chat-section">

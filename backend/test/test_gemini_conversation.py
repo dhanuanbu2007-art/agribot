@@ -1,11 +1,17 @@
 from google import genai
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BACKEND_DIR / ".env")
+
+api_key = os.getenv("GEMINI_API_KEY", "").strip()
+if not api_key:
+    raise ValueError(f"GEMINI_API_KEY is not set. Checked: {BACKEND_DIR / '.env'}")
 
 client = genai.Client(
-    api_key=os.getenv("GEMINI_API_KEY")
+    api_key=api_key
 )
 
 MODEL_NAME = "gemini-3.5-flash-lite"

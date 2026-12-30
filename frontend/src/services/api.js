@@ -38,6 +38,27 @@ async function parseResponse(response) {
 }
 
 
+function buildAuthHeaders(idToken, { includeJson = false, accept = "application/json" } = {}) {
+  if (!idToken || typeof idToken !== "string" || !idToken.trim()) {
+    throw new Error("Authentication required. Please sign in again.");
+  }
+
+  const headers = {
+    Authorization: `Bearer ${idToken.trim()}`,
+  };
+
+  if (accept) {
+    headers.Accept = accept;
+  }
+
+  if (includeJson) {
+    headers["Content-Type"] = "application/json";
+  }
+
+  return headers;
+}
+
+
 // --------------------------------------------------
 // Backend health check
 // --------------------------------------------------
@@ -72,15 +93,7 @@ export async function sendChatMessage(
     throw new Error("Question cannot be empty.");
   }
 
-  const headers = {
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-
-  // Firebase authentication token
-  if (idToken) {
-    headers.Authorization = `Bearer ${idToken}`;
-  }
+  const headers = buildAuthHeaders(idToken, { includeJson: true });
 
   const payload = {
     question: question.trim(),
@@ -106,38 +119,26 @@ export async function sendChatMessage(
 // --------------------------------------------------
 
 export async function getHistory(idToken) {
-  const headers = { Accept: "application/json" };
-  if (idToken) headers.Authorization = `Bearer ${idToken}`;
-
   const response = await fetch(`${BASE_URL}/history`, {
     method: "GET",
-    headers,
+    headers: buildAuthHeaders(idToken),
   });
   return parseResponse(response);
 }
 
 export async function saveHistory(conversations, idToken) {
-  const headers = {
-    "Content-Type": "application/json",
-    Accept: "application/json",
-  };
-  if (idToken) headers.Authorization = `Bearer ${idToken}`;
-
   const response = await fetch(`${BASE_URL}/history`, {
     method: "POST",
-    headers,
+    headers: buildAuthHeaders(idToken, { includeJson: true }),
     body: JSON.stringify(conversations),
   });
   return parseResponse(response);
 }
 
 export async function deleteConversation(conversationId, idToken) {
-  const headers = { Accept: "application/json" };
-  if (idToken) headers.Authorization = `Bearer ${idToken}`;
-
   const response = await fetch(`${BASE_URL}/history/${encodeURIComponent(conversationId)}`, {
     method: "DELETE",
-    headers,
+    headers: buildAuthHeaders(idToken),
   });
   return parseResponse(response);
 }
@@ -152,17 +153,9 @@ export async function generateTamilTTS(text, idToken = null) {
     throw new Error("Text cannot be empty.");
   }
 
-  const headers = {
-    "Content-Type": "application/json",
-  };
-
-  if (idToken) {
-    headers.Authorization = `Bearer ${idToken}`;
-  }
-
   const response = await fetch(`${BASE_URL}/tts/tamil`, {
     method: "POST",
-    headers,
+    headers: buildAuthHeaders(idToken, { includeJson: true, accept: null }),
     body: JSON.stringify({ text: text.trim() }),
   });
 
@@ -187,5 +180,54 @@ export async function generateTamilTTS(text, idToken = null) {
 // --------------------------------------------------
 // Export API configuration
 // --------------------------------------------------
+// --------------------------------------------------
+// Gmail Management
+// --------------------------------------------------
+
+export async function getGmailAuthUrl(idToken) {
+  const response = await fetch(`${BASE_URL}/auth/google/url`, {
+    method: "GET",
+    headers: buildAuthHeaders(idToken),
+  });
+
+  return parseResponse(response);
+}
+
+export async function getGmailStatus(idToken) {
+  const response = await fetch(`${BASE_URL}/gmail/status`, {
+    method: "GET",
+    headers: buildAuthHeaders(idToken),
+  });
+
+  return parseResponse(response);
+}
+
+export async function getGmailInbox(idToken) {
+  const response = await fetch(`${BASE_URL}/gmail/inbox`, {
+    method: "GET",
+    headers: buildAuthHeaders(idToken),
+  });
+
+  return parseResponse(response);
+}
+
+export async function sendGmailMessage(idToken, emailData) {
+  const response = await fetch(`${BASE_URL}/gmail/send`, {
+    method: "POST",
+    headers: buildAuthHeaders(idToken, { includeJson: true }),
+    body: JSON.stringify(emailData),
+  });
+
+  return parseResponse(response);
+}
+
+export async function disconnectGmail(idToken) {
+  const response = await fetch(`${BASE_URL}/gmail/disconnect`, {
+    method: "DELETE",
+    headers: buildAuthHeaders(idToken),
+  });
+
+  return parseResponse(response);
+}
 
 export const API_BASE_URL = BASE_URL;

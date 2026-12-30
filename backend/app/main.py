@@ -7,16 +7,30 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from backend.app.gmail_storage import (
+    create_oauth_state,
+    consume_oauth_state,
+    save_oauth_code_verifier,
+    save_gmail_token,
+    get_gmail_token,
+    delete_gmail_token,
+)
+
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 import io
 import uuid
-
 from backend.firebase_auth import verify_firebase_token, initialize_firebase
 from backend.rag.chat import AgriGuideChat
 from backend.app import history_db
+from backend.app.gmail_service import (
+    get_authorization_url,
+    exchange_code,
+    read_inbox,
+    send_email,
+)
 
 
 # ==================================================
@@ -108,12 +122,14 @@ def get_current_user(
     """
 
     if not authorization:
+        print("[Auth 401] Missing Authorization header")
         raise HTTPException(
             status_code=401,
             detail="Authentication required.",
         )
 
     if not authorization.startswith("Bearer "):
+        print("[Auth 401] Invalid Authorization scheme (expected Bearer)")
         raise HTTPException(
             status_code=401,
             detail="Invalid authorization header.",
@@ -124,6 +140,7 @@ def get_current_user(
     ].strip()
 
     if not id_token:
+        print("[Auth 401] Empty Bearer token")
         raise HTTPException(
             status_code=401,
             detail="Firebase ID token is missing.",
@@ -137,6 +154,7 @@ def get_current_user(
         return decoded_token
 
     except ValueError as exc:
+        print(f"[Auth 401] Token verification failed: {exc}")
         raise HTTPException(
             status_code=401,
             detail=str(exc),
@@ -392,6 +410,266 @@ def generate_tamil_tts(
 
 
 # ==================================================
+# Gmail Integration
+# ==================================================
+
+class EmailRequest(BaseModel):
+    to: str
+    subject: str
+    body: str
+
+
+# ==================================================
+# Google OAuth URL
+# ==================================================
+
+@app.get("/auth/google/url")
+def gmail_auth_url(
+    current_user: dict = Depends(get_current_user)
+):
+    try:
+        user_uid = current_user.get("uid")
+
+        if not user_uid:
+            raise HTTPException(
+                status_code=401,
+                detail="User UID missing."
+            )
+
+        state = create_oauth_state(user_uid)
+
+        url, code_verifier = get_authorization_url(state)
+
+        save_oauth_code_verifier(
+            state,
+            code_verifier
+        )
+
+        return {
+            "authorization_url": url
+        }
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        print(f"[Gmail URL ERROR] {type(exc).__name__}: {exc}")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to start Gmail connection."
+        ) from exc
+
+
+# ==================================================
+# Google OAuth Callback
+# ==================================================
+
+@app.get("/auth/google/callback")
+def gmail_auth_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None
+):
+    if error:
+        raise HTTPException(
+            status_code=400,
+            detail="Google authorization was denied."
+        )
+
+    if not code or not state:
+        raise HTTPException(
+            status_code=400,
+            detail="Missing OAuth code or state."
+        )
+
+    oauth_data = consume_oauth_state(state)
+
+    if not oauth_data:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or expired OAuth state."
+        )
+
+    user_uid = oauth_data.get("user_uid")
+    code_verifier = oauth_data.get("code_verifier")
+
+    if not user_uid or not code_verifier:
+        raise HTTPException(
+            status_code=400,
+            detail="OAuth verification data is missing."
+        )
+
+    try:
+        credentials = exchange_code(
+            code,
+            state,
+            code_verifier
+        )
+
+        save_gmail_token(
+            user_uid,
+            credentials
+        )
+
+        return {
+            "success": True,
+            "message": "Gmail connected successfully."
+        }
+
+    except Exception as exc:
+        print(
+            f"[Gmail OAuth ERROR] "
+            f"{type(exc).__name__}: {exc}"
+        )
+
+        raise HTTPException(
+            status_code=500,
+            detail="Gmail connection failed."
+        ) from exc
+
+
+# ==================================================
+# Gmail Connection Status
+# ==================================================
+
+@app.get("/gmail/status")
+def gmail_status(
+    current_user: dict = Depends(get_current_user)
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user UID is missing.",
+        )
+
+    token = get_gmail_token(user_uid)
+
+    return {
+        "connected": token is not None
+    }
+
+
+# ==================================================
+# Read Gmail Inbox
+# ==================================================
+
+@app.get("/gmail/inbox")
+def gmail_inbox(
+    current_user: dict = Depends(get_current_user),
+    max_results: int = 10
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user UID is missing.",
+        )
+
+    token = get_gmail_token(user_uid)
+
+    if not token:
+        raise HTTPException(
+            status_code=400,
+            detail="Gmail is not connected."
+        )
+
+    try:
+        messages = read_inbox(
+            token,
+            max_results=min(max(1, max_results), 50),
+            on_credentials_refreshed=lambda creds: save_gmail_token(
+                user_uid, creds
+            ),
+        )
+
+        return {
+            "messages": messages
+        }
+
+    except Exception as exc:
+        print(f"[Gmail Inbox ERROR] {type(exc).__name__}: {exc}")
+
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to read Gmail inbox."
+        ) from exc
+
+
+# ==================================================
+# Send Gmail
+# ==================================================
+
+@app.post("/gmail/send")
+def gmail_send(
+    request: EmailRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user UID is missing.",
+        )
+
+    token = get_gmail_token(user_uid)
+
+    if not token:
+        raise HTTPException(
+            status_code=400,
+            detail="Gmail is not connected."
+        )
+
+    try:
+        result = send_email(
+            token,
+            request.to,
+            request.subject,
+            request.body,
+            on_credentials_refreshed=lambda creds: save_gmail_token(
+                user_uid, creds
+            ),
+        )
+
+        return {
+            "success": True,
+            "message_id": result.get("id")
+        }
+
+    except Exception as exc:
+        print(f"[Gmail Send ERROR] {type(exc).__name__}: {exc}")
+
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to send email."
+        ) from exc
+
+
+# ==================================================
+# Disconnect Gmail
+# ==================================================
+
+@app.delete("/gmail/disconnect")
+def gmail_disconnect(
+    current_user: dict = Depends(get_current_user)
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(
+            status_code=401,
+            detail="Authenticated user UID is missing.",
+        )
+
+    delete_gmail_token(user_uid)
+
+    return {
+        "success": True,
+        "message": "Gmail disconnected."
+    }
+
+
+# ==================================================
 # Production Entry Point (Render / Local)
 # ==================================================
 
@@ -404,4 +682,4 @@ if __name__ == "__main__":
         host="0.0.0.0",
         port=port,
         reload=False,
-    )
+    )

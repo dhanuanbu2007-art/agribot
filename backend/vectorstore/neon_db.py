@@ -29,15 +29,6 @@ def get_connection():
     return conn
 
 
-
-    conn = psycopg.connect(DATABASE_URL)
-
-    # Register pgvector support
-    register_vector(conn)
-
-    return conn
-
-
 def test_connection():
 
     conn = get_connection()

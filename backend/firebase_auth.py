@@ -169,26 +169,40 @@ def verify_firebase_token(id_token: str) -> dict:
     if not id_token or not id_token.strip():
         raise ValueError("Firebase ID token is missing.")
 
+    # Ensure Firebase Admin SDK is initialized even if startup init was deferred
+    if not firebase_admin._apps:
+        try:
+            initialize_firebase()
+        except Exception as exc:
+            print(
+                f"[Firebase Auth Error] SDK not initialized ({type(exc).__name__})"
+            )
+            raise ValueError("Firebase authentication service is not configured.") from exc
+
     try:
         decoded_token = auth.verify_id_token(id_token.strip())
         return decoded_token
 
     except auth.ExpiredIdTokenError as exc:
+        print("[Firebase Auth] Rejected request: ExpiredIdTokenError")
         raise ValueError("Firebase ID token has expired.") from exc
 
     except auth.RevokedIdTokenError as exc:
+        print("[Firebase Auth] Rejected request: RevokedIdTokenError")
         raise ValueError("Firebase ID token has been revoked.") from exc
 
     except auth.InvalidIdTokenError as exc:
+        print("[Firebase Auth] Rejected request: InvalidIdTokenError")
         raise ValueError("Firebase ID token is invalid.") from exc
 
     except auth.UserDisabledError as exc:
+        print("[Firebase Auth] Rejected request: UserDisabledError")
         raise ValueError("Firebase user account is disabled.") from exc
 
     except Exception as exc:
-        # Log error on server without leaking sensitive info to client
+        # Log only error type/message safely without exposing tokens or secrets
         print(
-            f"[Firebase Auth Error] {type(exc).__name__}: {exc}"
+            f"[Firebase Auth Error] {type(exc).__name__}"
         )
         raise ValueError("Firebase authentication failed.") from exc
 

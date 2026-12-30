@@ -68,3 +68,5 @@ desktop.ini
 # Uncomment if you do NOT want to upload the raw PDFs/text to GitHub:
 # documents/
 .neon
+
+credentials.json
