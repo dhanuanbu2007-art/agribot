@@ -11,6 +11,9 @@ export default function ChatWindow({
   language = 'en',
   onSendMessage,
   onClearError,
+  onConfirmEmail,
+  onCancelEmail,
+  onEditEmail,
 }) {
   const messagesEndRef = useRef(null);
 
@@ -55,7 +58,14 @@ export default function ChatWindow({
         ) : (
           <div className="messages-inner">
             {messages.map((msg) => (
-              <ChatMessage key={msg.id} message={msg} language={language} />
+              <ChatMessage
+                key={msg.id}
+                message={msg}
+                language={language}
+                onConfirmEmail={onConfirmEmail}
+                onCancelEmail={onCancelEmail}
+                onEditEmail={onEditEmail}
+              />
             ))}
 
             {isLoading && <LoadingIndicator language={language} />}

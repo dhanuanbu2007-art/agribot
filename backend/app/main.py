@@ -7,29 +7,58 @@ ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from backend.app.gmail_storage import (
-    create_oauth_state,
-    consume_oauth_state,
-    save_oauth_code_verifier,
-    save_gmail_token,
-    get_gmail_token,
-    delete_gmail_token,
-)
-
-from fastapi import Body, Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 import io
+import json
+import urllib.parse
 import uuid
 from backend.firebase_auth import verify_firebase_token, initialize_firebase
 from backend.rag.chat import AgriGuideChat
 from backend.app import history_db
 from backend.app.gmail_service import (
-    get_authorization_url,
+    CENTRAL_GMAIL_SENDER,
     exchange_code,
-    read_inbox,
-    send_email,
+    get_authorization_url,
+    get_authorized_email,
+    revoke_oauth_credentials,
+)
+from backend.app.gmail_storage import (
+    consume_oauth_state,
+    create_oauth_state,
+    save_central_gmail_token,
+    save_oauth_code_verifier,
+)
+from backend.app.email_service import (
+    EmailConfigError,
+    EmailDeliveryError,
+    EmailProviderAuthError,
+    EmailRateLimitError,
+    EmailValidationError,
+    get_email_config_status,
+    send_transactional_email,
+    validate_body,
+    validate_email_address,
+    validate_subject,
+    verify_webhook_signature,
+)
+from backend.app.email_storage import (
+    cancel_email_draft,
+    check_user_rate_limit,
+    claim_email_draft_for_sending,
+    create_email_draft,
+    get_email_draft,
+    get_user_email_history,
+    mark_email_failed,
+    mark_email_sent,
+    update_delivery_status_by_provider_id,
+    update_email_draft,
+)
+from backend.agents.email_assistant import (
+    detect_email_intent,
+    generate_agricultural_email,
 )
 
 
@@ -410,263 +439,533 @@ def generate_tamil_tts(
 
 
 # ==================================================
-# Gmail Integration
+# Central Gmail One-Time OAuth Authorization
 # ==================================================
 
-class EmailRequest(BaseModel):
+def _get_central_gmail_admins() -> set[str]:
+    raw = (os.getenv("CENTRAL_GMAIL_ADMIN_EMAILS") or "").strip()
+    admins = {CENTRAL_GMAIL_SENDER}
+    if raw:
+        admins.update(e.strip().lower() for e in raw.split(",") if e.strip())
+    return admins
+
+
+def is_central_gmail_admin(current_user: dict) -> bool:
+    email = (current_user.get("email") or "").strip().lower()
+    return bool(email and email in _get_central_gmail_admins())
+
+
+def _get_safe_return_origin(request: Request) -> str | None:
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if origin and origin in allowed_origins:
+        return origin
+    referer = (request.headers.get("referer") or "").strip()
+    if referer:
+        parsed = urllib.parse.urlparse(referer)
+        candidate = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+        if candidate in allowed_origins:
+            return candidate
+    return None
+
+
+def _oauth_callback_response(return_origin: str | None, params: dict, json_payload: dict, status_code: int = 200):
+    if return_origin and return_origin in allowed_origins:
+        query = urllib.parse.urlencode(params)
+        return RedirectResponse(url=f"{return_origin}/?{query}", status_code=302)
+    if status_code >= 400:
+        raise HTTPException(
+            status_code=status_code,
+            detail=json_payload.get("detail") or json_payload.get("message") or "OAuth error.",
+        )
+    return json_payload
+
+
+@app.get("/auth/google/url")
+def central_gmail_auth_url(
+    request: Request,
+    current_user: dict = Depends(get_current_user),
+):
+    """
+    Generate a Google OAuth URL preselected for the fixed central Gmail sender
+    (dhanuanbu0724@gmail.com). Restricted to the AgriGuide administrator.
+    """
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    if not is_central_gmail_admin(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only the AgriGuide administrator can connect the central Gmail account.",
+        )
+
+    try:
+        return_origin = _get_safe_return_origin(request)
+        state = create_oauth_state(
+            initiated_by_uid=user_uid,
+            expected_email=CENTRAL_GMAIL_SENDER,
+            return_origin=return_origin,
+        )
+        url, code_verifier = get_authorization_url(
+            state,
+            login_hint=CENTRAL_GMAIL_SENDER,
+        )
+        save_oauth_code_verifier(state, code_verifier)
+
+        return {
+            "authorization_url": url,
+            "central_sender": CENTRAL_GMAIL_SENDER,
+        }
+    except Exception as exc:
+        print(f"[Central Gmail URL ERROR] {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to start central Gmail authorization.",
+        ) from exc
+
+
+@app.get("/auth/google/callback")
+def central_gmail_auth_callback(
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+):
+    """
+    Complete Google OAuth for the central sender account.
+    Strictly verifies that the authorized Google account is dhanuanbu0724@gmail.com
+    before saving its encrypted refresh token.
+    """
+    if error:
+        origin = None
+        if state:
+            oauth_data = consume_oauth_state(state)
+            origin = oauth_data.get("return_origin") if oauth_data else None
+        return _oauth_callback_response(
+            origin,
+            {"central_gmail": "error", "reason": "Google authorization was denied."},
+            {"detail": "Google authorization was denied."},
+            status_code=400,
+        )
+
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing OAuth code or state.")
+
+    oauth_data = consume_oauth_state(state)
+    if not oauth_data:
+        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state.")
+
+    code_verifier = oauth_data.get("code_verifier")
+    expected_email = (oauth_data.get("expected_email") or CENTRAL_GMAIL_SENDER).strip().lower()
+    return_origin = oauth_data.get("return_origin")
+
+    if not code_verifier:
+        return _oauth_callback_response(
+            return_origin,
+            {"central_gmail": "error", "reason": "OAuth verification data is missing."},
+            {"detail": "OAuth verification data is missing."},
+            status_code=400,
+        )
+
+    try:
+        credentials = exchange_code(code, state, code_verifier)
+        authorized_email = get_authorized_email(credentials)
+
+        if authorized_email != expected_email:
+            revoke_oauth_credentials(credentials)
+            print(
+                f"[Central Gmail OAuth Mismatch] Rejected {authorized_email}; expected {expected_email}."
+            )
+            detail_msg = (
+                f"Only the central AgriGuide account ({expected_email}) can be authorized. "
+                f"You signed in as {authorized_email}."
+            )
+            return _oauth_callback_response(
+                return_origin,
+                {
+                    "central_gmail": "mismatch",
+                    "expected": expected_email,
+                    "got": authorized_email,
+                },
+                {"detail": detail_msg},
+                status_code=403,
+            )
+
+        save_central_gmail_token(credentials, authorized_email)
+
+        return _oauth_callback_response(
+            return_origin,
+            {"central_gmail": "connected", "email": authorized_email},
+            {
+                "success": True,
+                "message": f"Central Gmail sender ({authorized_email}) authorized successfully.",
+                "sender_email": authorized_email,
+            },
+            status_code=200,
+        )
+
+    except HTTPException:
+        raise
+    except Exception as exc:
+        print(f"[Central Gmail OAuth ERROR] {type(exc).__name__}: {exc}")
+        return _oauth_callback_response(
+            return_origin,
+            {"central_gmail": "error", "reason": "Central Gmail authorization failed."},
+            {"detail": "Central Gmail authorization failed."},
+            status_code=500,
+        )
+
+
+# ==================================================
+# Centralized AI Email Agent Integration
+# ==================================================
+
+class EmailDraftRequest(BaseModel):
     to: str
     subject: str
     body: str
 
 
-# ==================================================
-# Google OAuth URL
-# ==================================================
-
-@app.get("/auth/google/url")
-def gmail_auth_url(
-    current_user: dict = Depends(get_current_user)
-):
-    try:
-        user_uid = current_user.get("uid")
-
-        if not user_uid:
-            raise HTTPException(
-                status_code=401,
-                detail="User UID missing."
-            )
-
-        state = create_oauth_state(user_uid)
-
-        url, code_verifier = get_authorization_url(state)
-
-        save_oauth_code_verifier(
-            state,
-            code_verifier
-        )
-
-        return {
-            "authorization_url": url
-        }
-
-    except HTTPException:
-        raise
-
-    except Exception as exc:
-        print(f"[Gmail URL ERROR] {type(exc).__name__}: {exc}")
-
-        raise HTTPException(
-            status_code=500,
-            detail="Unable to start Gmail connection."
-        ) from exc
+class EmailConfirmRequest(BaseModel):
+    draft_id: str
 
 
-# ==================================================
-# Google OAuth Callback
-# ==================================================
-
-@app.get("/auth/google/callback")
-def gmail_auth_callback(
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None
-):
-    if error:
-        raise HTTPException(
-            status_code=400,
-            detail="Google authorization was denied."
-        )
-
-    if not code or not state:
-        raise HTTPException(
-            status_code=400,
-            detail="Missing OAuth code or state."
-        )
-
-    oauth_data = consume_oauth_state(state)
-
-    if not oauth_data:
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid or expired OAuth state."
-        )
-
-    user_uid = oauth_data.get("user_uid")
-    code_verifier = oauth_data.get("code_verifier")
-
-    if not user_uid or not code_verifier:
-        raise HTTPException(
-            status_code=400,
-            detail="OAuth verification data is missing."
-        )
-
-    try:
-        credentials = exchange_code(
-            code,
-            state,
-            code_verifier
-        )
-
-        save_gmail_token(
-            user_uid,
-            credentials
-        )
-
-        return {
-            "success": True,
-            "message": "Gmail connected successfully."
-        }
-
-    except Exception as exc:
-        print(
-            f"[Gmail OAuth ERROR] "
-            f"{type(exc).__name__}: {exc}"
-        )
-
-        raise HTTPException(
-            status_code=500,
-            detail="Gmail connection failed."
-        ) from exc
+class EmailIntentRequest(BaseModel):
+    message: str
 
 
-# ==================================================
-# Gmail Connection Status
-# ==================================================
+class EmailGenerateRequest(BaseModel):
+    prompt: str
+    language: str = "english"
+    mode: str = "direct_recommendation"
+    recipient_role: str | None = None
+    details: dict | None = None
 
-@app.get("/gmail/status")
-def gmail_status(
-    current_user: dict = Depends(get_current_user)
-):
+
+@app.get("/email/health")
+def email_health(current_user: dict = Depends(get_current_user)):
     user_uid = current_user.get("uid")
     if not user_uid:
-        raise HTTPException(
-            status_code=401,
-            detail="Authenticated user UID is missing.",
-        )
-
-    token = get_gmail_token(user_uid)
-
-    return {
-        "connected": token is not None
-    }
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    status = get_email_config_status()
+    status["is_admin"] = is_central_gmail_admin(current_user)
+    return status
 
 
-# ==================================================
-# Read Gmail Inbox
-# ==================================================
-
-@app.get("/gmail/inbox")
-def gmail_inbox(
+@app.post("/email/draft")
+def create_centralized_email_draft(
+    request: EmailDraftRequest,
     current_user: dict = Depends(get_current_user),
-    max_results: int = 10
 ):
     user_uid = current_user.get("uid")
     if not user_uid:
-        raise HTTPException(
-            status_code=401,
-            detail="Authenticated user UID is missing.",
-        )
+        raise HTTPException(status_code=401, detail="Authentication required.")
 
-    token = get_gmail_token(user_uid)
-
-    if not token:
+    config_status = get_email_config_status()
+    if not config_status["configured"]:
         raise HTTPException(
-            status_code=400,
-            detail="Gmail is not connected."
+            status_code=503,
+            detail="Email service is not configured on the server. " + " ".join(config_status["issues"]),
         )
 
     try:
-        messages = read_inbox(
-            token,
-            max_results=min(max(1, max_results), 50),
-            on_credentials_refreshed=lambda creds: save_gmail_token(
-                user_uid, creds
-            ),
-        )
+        recipient = validate_email_address(request.to)
+        subject = validate_subject(request.subject)
+        body = validate_body(request.body)
+    except EmailValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        return {
-            "messages": messages
-        }
-
-    except Exception as exc:
-        print(f"[Gmail Inbox ERROR] {type(exc).__name__}: {exc}")
-
+    if not check_user_rate_limit(user_uid):
         raise HTTPException(
-            status_code=502,
-            detail="Unable to read Gmail inbox."
-        ) from exc
-
-
-# ==================================================
-# Send Gmail
-# ==================================================
-
-@app.post("/gmail/send")
-def gmail_send(
-    request: EmailRequest,
-    current_user: dict = Depends(get_current_user)
-):
-    user_uid = current_user.get("uid")
-    if not user_uid:
-        raise HTTPException(
-            status_code=401,
-            detail="Authenticated user UID is missing.",
-        )
-
-    token = get_gmail_token(user_uid)
-
-    if not token:
-        raise HTTPException(
-            status_code=400,
-            detail="Gmail is not connected."
+            status_code=429,
+            detail="Hourly email limit reached. Please wait before creating more drafts.",
         )
 
     try:
-        result = send_email(
-            token,
-            request.to,
-            request.subject,
-            request.body,
-            on_credentials_refreshed=lambda creds: save_gmail_token(
-                user_uid, creds
-            ),
+        draft = create_email_draft(
+            user_id=user_uid,
+            recipient_email=recipient,
+            sender_email=CENTRAL_GMAIL_SENDER,
+            subject=subject,
+            message_body=body,
+            provider="gmail",
         )
-
-        return {
-            "success": True,
-            "message_id": result.get("id")
-        }
-
     except Exception as exc:
-        print(f"[Gmail Send ERROR] {type(exc).__name__}: {exc}")
-
-        raise HTTPException(
-            status_code=502,
-            detail="Unable to send email."
-        ) from exc
-
-
-# ==================================================
-# Disconnect Gmail
-# ==================================================
-
-@app.delete("/gmail/disconnect")
-def gmail_disconnect(
-    current_user: dict = Depends(get_current_user)
-):
-    user_uid = current_user.get("uid")
-    if not user_uid:
-        raise HTTPException(
-            status_code=401,
-            detail="Authenticated user UID is missing.",
-        )
-
-    delete_gmail_token(user_uid)
+        print(f"[Email Draft Error] {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail="Failed to store email draft.") from exc
 
     return {
         "success": True,
-        "message": "Gmail disconnected."
+        "draft_id": draft["id"],
+        "sender_email": draft["sender_email"],
+        "status": draft["status"],
+        "expires_at": draft["expires_at"],
+        "email": {
+            "to": draft["recipient_email"],
+            "subject": draft["subject"],
+            "body": draft["message_body"],
+        },
+        "message": "Review this email and confirm before sending.",
     }
+
+
+@app.get("/email/draft/{draft_id}")
+def get_centralized_email_draft(
+    draft_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    draft = get_email_draft(user_uid, draft_id.strip())
+    if not draft:
+        raise HTTPException(status_code=404, detail="Email draft not found.")
+
+    return {
+        "draft_id": draft["id"],
+        "sender_email": draft["sender_email"],
+        "status": draft["status"],
+        "expires_at": draft["expires_at"],
+        "provider_message_id": draft["provider_message_id"],
+        "email": {
+            "to": draft["recipient_email"],
+            "subject": draft["subject"],
+            "body": draft["message_body"],
+        },
+    }
+
+
+@app.put("/email/draft/{draft_id}")
+def edit_centralized_email_draft(
+    draft_id: str,
+    request: EmailDraftRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    clean_draft_id = draft_id.strip()
+    if not clean_draft_id:
+        raise HTTPException(status_code=400, detail="Draft ID is required.")
+
+    try:
+        recipient = validate_email_address(request.to)
+        subject = validate_subject(request.subject)
+        body = validate_body(request.body)
+    except EmailValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    updated = update_email_draft(
+        user_id=user_uid,
+        draft_id=clean_draft_id,
+        recipient_email=recipient,
+        subject=subject,
+        message_body=body,
+    )
+    if not updated:
+        raise HTTPException(
+            status_code=400,
+            detail="Draft is invalid, expired, or cannot be edited.",
+        )
+
+    return {
+        "success": True,
+        "draft_id": updated["id"],
+        "sender_email": updated["sender_email"],
+        "status": updated["status"],
+        "email": {
+            "to": updated["recipient_email"],
+            "subject": updated["subject"],
+            "body": updated["message_body"],
+        },
+        "message": "Draft updated successfully.",
+    }
+
+
+@app.delete("/email/draft/{draft_id}")
+def delete_centralized_email_draft(
+    draft_id: str,
+    current_user: dict = Depends(get_current_user),
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    clean_draft_id = draft_id.strip()
+    if not clean_draft_id:
+        raise HTTPException(status_code=400, detail="Draft ID is required.")
+
+    cancelled = cancel_email_draft(user_uid, clean_draft_id)
+    if not cancelled:
+        raise HTTPException(
+            status_code=400,
+            detail="Draft is invalid, expired, or already processed.",
+        )
+
+    return {
+        "success": True,
+        "message": "Email draft cancelled.",
+    }
+
+
+@app.post("/email/send")
+def send_centralized_email(
+    request: EmailConfirmRequest,
+    current_user: dict = Depends(get_current_user),
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    clean_draft_id = (request.draft_id or "").strip()
+    if not clean_draft_id:
+        raise HTTPException(status_code=400, detail="Draft ID is required.")
+
+    # Atomically claim pending, non-expired draft owned by user_uid
+    draft = claim_email_draft_for_sending(user_uid, clean_draft_id)
+    if not draft:
+        raise HTTPException(
+            status_code=400,
+            detail="Draft is invalid, expired, or already used.",
+        )
+
+    try:
+        result = send_transactional_email(
+            to_email=draft["recipient_email"],
+            subject=draft["subject"],
+            body_text=draft["message_body"],
+            idempotency_key=f"agriguide-{clean_draft_id}",
+        )
+        mark_email_sent(clean_draft_id, result["message_id"])
+
+        return {
+            "success": True,
+            "message": "Email sent successfully.",
+            "message_id": result["message_id"],
+            "sender_email": result["sender_email"],
+            "provider": result["provider"],
+        }
+
+    except EmailProviderAuthError as exc:
+        mark_email_failed(clean_draft_id, str(exc))
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    except EmailValidationError as exc:
+        mark_email_failed(clean_draft_id, str(exc))
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    except EmailRateLimitError as exc:
+        mark_email_failed(clean_draft_id, str(exc))
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+
+    except EmailConfigError as exc:
+        mark_email_failed(clean_draft_id, str(exc))
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    except EmailDeliveryError as exc:
+        mark_email_failed(clean_draft_id, str(exc))
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    except Exception as exc:
+        print(f"[Email Send Error] {type(exc).__name__}: {exc}")
+        mark_email_failed(clean_draft_id, "Unexpected email delivery failure.")
+        raise HTTPException(status_code=502, detail="Unable to send email.") from exc
+
+
+@app.get("/email/history")
+def list_user_email_history(
+    current_user: dict = Depends(get_current_user),
+    limit: int = 20,
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    try:
+        items = get_user_email_history(user_uid, limit=limit)
+        return {"emails": items}
+    except Exception as exc:
+        print(f"[Email History Error] {type(exc).__name__}: {exc}")
+        raise HTTPException(status_code=500, detail="Unable to load email history.") from exc
+
+
+@app.post("/email/webhook")
+async def email_delivery_webhook(
+    request: Request,
+    x_webhook_signature: str | None = Header(default=None),
+):
+    raw_body = await request.body()
+    if not verify_webhook_signature(raw_body, x_webhook_signature):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid webhook payload.") from exc
+
+    event_type = (payload.get("type") or "").strip().lower()
+    data = payload.get("data") or {}
+    provider_msg_id = (data.get("email_id") or data.get("id") or "").strip()
+
+    status_map = {
+        "email.delivered": "delivered",
+        "email.bounced": "bounced",
+        "email.failed": "failed",
+    }
+    mapped_status = status_map.get(event_type)
+
+    updated = False
+    if mapped_status and provider_msg_id:
+        updated = update_delivery_status_by_provider_id(provider_msg_id, mapped_status)
+
+    return {"received": True, "updated": updated}
+
+
+# ==================================================
+# Intelligent Agricultural Email Assistant Endpoints
+# ==================================================
+
+@app.post("/email-assistant/analyze")
+def analyze_email_request(
+    request: EmailIntentRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    return detect_email_intent(request.message)
+
+
+@app.post("/email-assistant/generate")
+def generate_email_draft_content(
+    request: EmailGenerateRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    user_uid = current_user.get("uid")
+    if not user_uid:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+
+    prompt_text = (request.prompt or "").strip()
+    if not prompt_text and not request.details:
+        raise HTTPException(status_code=400, detail="Email prompt or details are required.")
+
+    try:
+        generated = generate_agricultural_email(
+            prompt=prompt_text,
+            language=(request.language or "english").strip().lower(),
+            mode=(request.mode or "direct_recommendation").strip().lower(),
+            recipient_role=request.recipient_role,
+            details=request.details or {},
+        )
+        return generated
+    except Exception as exc:
+        print(f"[Email Assistant Generate ERROR] {type(exc).__name__}: {exc}")
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to generate email draft."
+        ) from exc
 
 
 # ==================================================

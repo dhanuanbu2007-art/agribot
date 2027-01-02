@@ -7,9 +7,7 @@ const CONFIGURED_API_URL = (
   import.meta.env.VITE_API_URL || ""
 ).trim();
 
-const BASE_URL = PROXY_ENABLED
-  ? ""
-  : (CONFIGURED_API_URL || PROD_API_URL);
+const BASE_URL = CONFIGURED_API_URL || (PROXY_ENABLED ? "" : PROD_API_URL);
 
 
 // --------------------------------------------------
@@ -181,10 +179,19 @@ export async function generateTamilTTS(text, idToken = null) {
 // Export API configuration
 // --------------------------------------------------
 // --------------------------------------------------
-// Gmail Management
+// Centralized AI Email Agent Management
 // --------------------------------------------------
 
-export async function getGmailAuthUrl(idToken) {
+export async function getEmailHealth(idToken) {
+  const response = await fetch(`${BASE_URL}/email/health`, {
+    method: "GET",
+    headers: buildAuthHeaders(idToken),
+  });
+
+  return parseResponse(response);
+}
+
+export async function getCentralGmailAuthUrl(idToken) {
   const response = await fetch(`${BASE_URL}/auth/google/url`, {
     method: "GET",
     headers: buildAuthHeaders(idToken),
@@ -193,26 +200,8 @@ export async function getGmailAuthUrl(idToken) {
   return parseResponse(response);
 }
 
-export async function getGmailStatus(idToken) {
-  const response = await fetch(`${BASE_URL}/gmail/status`, {
-    method: "GET",
-    headers: buildAuthHeaders(idToken),
-  });
-
-  return parseResponse(response);
-}
-
-export async function getGmailInbox(idToken) {
-  const response = await fetch(`${BASE_URL}/gmail/inbox`, {
-    method: "GET",
-    headers: buildAuthHeaders(idToken),
-  });
-
-  return parseResponse(response);
-}
-
-export async function sendGmailMessage(idToken, emailData) {
-  const response = await fetch(`${BASE_URL}/gmail/send`, {
+export async function createEmailDraft(idToken, emailData) {
+  const response = await fetch(`${BASE_URL}/email/draft`, {
     method: "POST",
     headers: buildAuthHeaders(idToken, { includeJson: true }),
     body: JSON.stringify(emailData),
@@ -221,10 +210,101 @@ export async function sendGmailMessage(idToken, emailData) {
   return parseResponse(response);
 }
 
-export async function disconnectGmail(idToken) {
-  const response = await fetch(`${BASE_URL}/gmail/disconnect`, {
-    method: "DELETE",
-    headers: buildAuthHeaders(idToken),
+export async function getEmailDraft(idToken, draftId) {
+  if (!draftId || typeof draftId !== "string" || !draftId.trim()) {
+    throw new Error("Draft ID is required.");
+  }
+
+  const response = await fetch(
+    `${BASE_URL}/email/draft/${encodeURIComponent(draftId.trim())}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(idToken),
+    }
+  );
+
+  return parseResponse(response);
+}
+
+export async function updateEmailDraft(idToken, draftId, emailData) {
+  if (!draftId || typeof draftId !== "string" || !draftId.trim()) {
+    throw new Error("Draft ID is required.");
+  }
+
+  const response = await fetch(
+    `${BASE_URL}/email/draft/${encodeURIComponent(draftId.trim())}`,
+    {
+      method: "PUT",
+      headers: buildAuthHeaders(idToken, { includeJson: true }),
+      body: JSON.stringify(emailData),
+    }
+  );
+
+  return parseResponse(response);
+}
+
+export async function cancelEmailDraft(idToken, draftId) {
+  if (!draftId || typeof draftId !== "string" || !draftId.trim()) {
+    throw new Error("Draft ID is required.");
+  }
+
+  const response = await fetch(
+    `${BASE_URL}/email/draft/${encodeURIComponent(draftId.trim())}`,
+    {
+      method: "DELETE",
+      headers: buildAuthHeaders(idToken),
+    }
+  );
+
+  return parseResponse(response);
+}
+
+export async function sendEmailDraft(idToken, draftId) {
+  if (!draftId || typeof draftId !== "string" || !draftId.trim()) {
+    throw new Error("Draft ID is required.");
+  }
+
+  const response = await fetch(`${BASE_URL}/email/send`, {
+    method: "POST",
+    headers: buildAuthHeaders(idToken, { includeJson: true }),
+    body: JSON.stringify({ draft_id: draftId.trim() }),
+  });
+
+  return parseResponse(response);
+}
+
+export async function getEmailHistory(idToken, limit = 20) {
+  const response = await fetch(
+    `${BASE_URL}/email/history?limit=${encodeURIComponent(limit)}`,
+    {
+      method: "GET",
+      headers: buildAuthHeaders(idToken),
+    }
+  );
+
+  return parseResponse(response);
+}
+
+
+// --------------------------------------------------
+// Intelligent Agricultural Email Assistant
+// --------------------------------------------------
+
+export async function analyzeEmailIntent(idToken, message) {
+  const response = await fetch(`${BASE_URL}/email-assistant/analyze`, {
+    method: "POST",
+    headers: buildAuthHeaders(idToken, { includeJson: true }),
+    body: JSON.stringify({ message }),
+  });
+
+  return parseResponse(response);
+}
+
+export async function generateEmailDraft(idToken, payload) {
+  const response = await fetch(`${BASE_URL}/email-assistant/generate`, {
+    method: "POST",
+    headers: buildAuthHeaders(idToken, { includeJson: true }),
+    body: JSON.stringify(payload),
   });
 
   return parseResponse(response);

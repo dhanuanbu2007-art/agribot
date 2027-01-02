@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useEffect, useRef } from 'react';
-import { Sprout, User, AlertTriangle, Volume2, VolumeX, X, Loader2 } from 'lucide-react';
+import { Sprout, User, AlertTriangle, Volume2, VolumeX, X, Loader2, Mail, Send, CheckCircle2, XCircle, Pencil, Save } from 'lucide-react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import SourceCard from './SourceCard';
@@ -88,10 +88,64 @@ function getBestVoice(voices, langCode) {
   return null;
 }
 
-export default function ChatMessage({ message, language = 'en' }) {
+export default function ChatMessage({ message, language = 'en', onConfirmEmail, onCancelEmail, onEditEmail }) {
   const isUser = message.role === 'user';
   const rawText = message.content || message.text || '';
   const isError = Boolean(message.isError);
+  const emailPreview = message.emailPreview || null;
+
+  const [isEditingEmail, setIsEditingEmail] = useState(false);
+  const [editTo, setEditTo] = useState(emailPreview?.to || '');
+  const [editSubject, setEditSubject] = useState(emailPreview?.subject || '');
+  const [editBody, setEditBody] = useState(emailPreview?.body || '');
+  const [editError, setEditError] = useState('');
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
+
+  useEffect(() => {
+    if (emailPreview && !isEditingEmail) {
+      setEditTo(emailPreview.to || '');
+      setEditSubject(emailPreview.subject || '');
+      setEditBody(emailPreview.body || '');
+    }
+  }, [emailPreview?.to, emailPreview?.subject, emailPreview?.body, isEditingEmail]);
+
+  const handleSaveEmailEdit = async () => {
+    const cleanTo = editTo.trim();
+    const cleanSubject = editSubject.replace(/[\r\n]+/g, ' ').trim();
+    const cleanBody = editBody.trim();
+
+    if (!cleanTo || !cleanSubject || !cleanBody) {
+      setEditError('Recipient, subject, and message are all required.');
+      return;
+    }
+    const recipientParts = cleanTo.split(/[,;]/).map((p) => p.trim()).filter(Boolean);
+    if (
+      recipientParts.length === 0 ||
+      !recipientParts.every((p) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(p))
+    ) {
+      setEditError('Please enter valid recipient email address(es), separated by commas if multiple.');
+      return;
+    }
+    if (!onEditEmail || !emailPreview?.draftId) {
+      setEditError('Unable to update draft right now.');
+      return;
+    }
+
+    setEditError('');
+    setIsSavingEdit(true);
+    try {
+      await onEditEmail(emailPreview.draftId, {
+        to: cleanTo,
+        subject: cleanSubject,
+        body: cleanBody,
+      });
+      setIsEditingEmail(false);
+    } catch (err) {
+      setEditError(err?.message || 'Failed to save changes.');
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
 
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isLoadingAudio, setIsLoadingAudio] = useState(false);
@@ -357,7 +411,7 @@ export default function ChatMessage({ message, language = 'en' }) {
           {time && <span className="msg-timestamp">{time}</span>}
 
           {/* Text-to-Speech Speaker Button */}
-          {!isUser && !isError && isTtsSupported && body && (
+          {!isUser && !isError && !emailPreview && isTtsSupported && body && (
             <button
               type="button"
               className={`msg-speaker-btn ${isSpeaking ? 'speaking' : ''} ${isLoadingAudio ? 'loading' : ''}`}
@@ -403,6 +457,209 @@ export default function ChatMessage({ message, language = 'en' }) {
           ) : isError ? (
             <div className="error-text-content">
               <p>{body || 'Failed to connect with AgriGuide AI. Please try again.'}</p>
+            </div>
+          ) : emailPreview ? (
+            <div className="email-preview-wrapper">
+              {body && (
+                <div className="markdown-render-area email-preview-intro">
+                  <Markdown remarkPlugins={[remarkGfm]}>{body}</Markdown>
+                </div>
+              )}
+
+              <div className={`email-preview-card status-${emailPreview.status || 'pending'}`}>
+                <div className="email-preview-header">
+                  <div className="email-preview-title">
+                    <Mail size={16} aria-hidden="true" />
+                    <span>Email Preview</span>
+                  </div>
+                  <span className={`email-status-badge status-${emailPreview.status || 'pending'}`}>
+                    {emailPreview.status === 'sending' && <Loader2 size={12} className="spin-icon" />}
+                    {emailPreview.status === 'sent' && <CheckCircle2 size={12} />}
+                    {emailPreview.status === 'cancelled' && <XCircle size={12} />}
+                    {emailPreview.status === 'failed' && <AlertTriangle size={12} />}
+                    <span>
+                      {emailPreview.status === 'sending'
+                        ? 'Sending...'
+                        : emailPreview.status === 'sent'
+                        ? 'Sent'
+                        : emailPreview.status === 'cancelled'
+                        ? 'Cancelled'
+                        : emailPreview.status === 'failed'
+                        ? 'Failed'
+                        : 'Awaiting Confirmation'}
+                    </span>
+                  </span>
+                </div>
+
+                <div className="email-preview-fields">
+                  {emailPreview.senderEmail && (
+                    <div className="email-preview-row">
+                      <span className="email-preview-label">From</span>
+                      <span className="email-preview-value email-sender-value">{emailPreview.senderEmail}</span>
+                    </div>
+                  )}
+
+                  {isEditingEmail ? (
+                    <>
+                      <div className="email-preview-row">
+                        <label className="email-preview-label" htmlFor={`edit-to-${emailPreview.draftId}`}>
+                          Recipient
+                        </label>
+                        <input
+                          id={`edit-to-${emailPreview.draftId}`}
+                          type="email"
+                          className="email-edit-input"
+                          value={editTo}
+                          onChange={(e) => setEditTo(e.target.value)}
+                          disabled={isSavingEdit}
+                        />
+                      </div>
+                      <div className="email-preview-row">
+                        <label className="email-preview-label" htmlFor={`edit-subj-${emailPreview.draftId}`}>
+                          Subject
+                        </label>
+                        <input
+                          id={`edit-subj-${emailPreview.draftId}`}
+                          type="text"
+                          className="email-edit-input"
+                          value={editSubject}
+                          onChange={(e) => setEditSubject(e.target.value)}
+                          disabled={isSavingEdit}
+                        />
+                      </div>
+                      <div className="email-preview-row email-preview-body-row">
+                        <label className="email-preview-label" htmlFor={`edit-body-${emailPreview.draftId}`}>
+                          Message
+                        </label>
+                        <textarea
+                          id={`edit-body-${emailPreview.draftId}`}
+                          className="email-edit-textarea"
+                          rows={6}
+                          value={editBody}
+                          onChange={(e) => setEditBody(e.target.value)}
+                          disabled={isSavingEdit}
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="email-preview-row">
+                        <span className="email-preview-label">Recipient</span>
+                        <span className="email-preview-value">{emailPreview.to}</span>
+                      </div>
+                      <div className="email-preview-row">
+                        <span className="email-preview-label">Subject</span>
+                        <span className="email-preview-value">{emailPreview.subject}</span>
+                      </div>
+                      <div className="email-preview-row email-preview-body-row">
+                        <span className="email-preview-label">Message</span>
+                        <div className="email-preview-body-text">{emailPreview.body}</div>
+                      </div>
+                    </>
+                  )}
+                </div>
+
+                {Array.isArray(emailPreview.sources) && emailPreview.sources.length > 0 && (
+                  <div className="email-preview-sources">
+                    Grounded using: {emailPreview.sources.join(', ')}
+                  </div>
+                )}
+
+                {(editError || emailPreview.error) && (
+                  <div className="email-preview-error" role="alert">
+                    <AlertTriangle size={14} aria-hidden="true" />
+                    <span>{editError || emailPreview.error}</span>
+                  </div>
+                )}
+
+                {(emailPreview.status === 'pending' || emailPreview.status === 'sending') && (
+                  <div className="email-preview-actions">
+                    {isEditingEmail ? (
+                      <>
+                        <button
+                          type="button"
+                          className="email-btn-confirm"
+                          disabled={isSavingEdit}
+                          onClick={handleSaveEmailEdit}
+                        >
+                          {isSavingEdit ? (
+                            <>
+                              <Loader2 size={15} className="spin-icon" />
+                              <span>Saving...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Save size={15} />
+                              <span>Save Changes</span>
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          className="email-btn-cancel"
+                          disabled={isSavingEdit}
+                          onClick={() => {
+                            setIsEditingEmail(false);
+                            setEditError('');
+                            setEditTo(emailPreview.to || '');
+                            setEditSubject(emailPreview.subject || '');
+                            setEditBody(emailPreview.body || '');
+                          }}
+                        >
+                          <X size={15} />
+                          <span>Cancel Edit</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <button
+                          type="button"
+                          className="email-btn-confirm"
+                          disabled={emailPreview.status === 'sending'}
+                          onClick={() => onConfirmEmail && onConfirmEmail(emailPreview.draftId)}
+                        >
+                          {emailPreview.status === 'sending' ? (
+                            <>
+                              <Loader2 size={15} className="spin-icon" />
+                              <span>Sending...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Send size={15} />
+                              <span>Confirm &amp; Send</span>
+                            </>
+                          )}
+                        </button>
+                        {emailPreview.status === 'pending' && onEditEmail && (
+                          <button
+                            type="button"
+                            className="email-btn-edit"
+                            onClick={() => {
+                              setEditTo(emailPreview.to || '');
+                              setEditSubject(emailPreview.subject || '');
+                              setEditBody(emailPreview.body || '');
+                              setEditError('');
+                              setIsEditingEmail(true);
+                            }}
+                          >
+                            <Pencil size={14} />
+                            <span>Edit</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="email-btn-cancel"
+                          disabled={emailPreview.status === 'sending'}
+                          onClick={() => onCancelEmail && onCancelEmail(emailPreview.draftId)}
+                        >
+                          <X size={15} />
+                          <span>Cancel</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           ) : (
             <>
