@@ -32,6 +32,14 @@ else:
 
 CREDENTIALS_FILE = ROOT_DIR / "credentials.json"
 
+EXPECTED_GOOGLE_CLIENT_ID = (
+    os.getenv(
+        "GOOGLE_CLIENT_ID",
+        "925768617398-km7sisqcidjasjg53fm147tmvsuvlk7o.apps.googleusercontent.com",
+    )
+    or "925768617398-km7sisqcidjasjg53fm147tmvsuvlk7o.apps.googleusercontent.com"
+).strip()
+
 CENTRAL_GMAIL_SENDER = (
     os.getenv("CENTRAL_GMAIL_SENDER", "dhanuanbu0724@gmail.com") or "dhanuanbu0724@gmail.com"
 ).strip().lower()
@@ -46,16 +54,87 @@ class GmailReauthRequiredError(RuntimeError):
     """Raised when the central Gmail OAuth token has expired or been revoked."""
 
 
+def _load_oauth_client_config():
+    """
+    Load Google OAuth client configuration from either:
+    1. GOOGLE_CLIENT_ID + GOOGLE_CLIENT_SECRET environment variables, or
+    2. credentials.json in the project root.
+
+    Returns (client_config_dict, source_label).
+    """
+    env_cid = (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
+    env_secret = (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip()
+
+    if env_cid and env_secret:
+        redirect_uri = (os.getenv("GOOGLE_REDIRECT_URI") or "").strip()
+        return {
+            "web": {
+                "client_id": env_cid,
+                "client_secret": env_secret,
+                "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+                "token_uri": "https://oauth2.googleapis.com/token",
+                "auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+                "redirect_uris": [redirect_uri] if redirect_uri else [],
+            }
+        }, "env"
+
+    if CREDENTIALS_FILE.exists():
+        data = json.loads(CREDENTIALS_FILE.read_text(encoding="utf-8"))
+        return data, "credentials.json"
+
+    raise FileNotFoundError(
+        "Google OAuth client configuration not found (credentials.json missing and "
+        "GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET not set)."
+    )
+
+
+def has_oauth_client_config() -> bool:
+    try:
+        _load_oauth_client_config()
+        return True
+    except Exception:
+        return False
+
+
+def get_oauth_client_diagnostics() -> dict:
+    """Return safe, non-secret OAuth client diagnostics."""
+    try:
+        cfg, source = _load_oauth_client_config()
+        section = cfg.get("web") or cfg.get("installed") or {}
+        cid = (section.get("client_id") or "").strip()
+        return {
+            "configured": bool(cid and section.get("client_secret")),
+            "source": source,
+            "client_id": cid or None,
+            "client_id_matches_expected": cid == EXPECTED_GOOGLE_CLIENT_ID,
+            "redirect_uri": (os.getenv("GOOGLE_REDIRECT_URI") or "").strip() or None,
+            "scopes": SCOPES,
+        }
+    except Exception as exc:
+        return {
+            "configured": False,
+            "source": None,
+            "client_id": None,
+            "client_id_matches_expected": False,
+            "redirect_uri": (os.getenv("GOOGLE_REDIRECT_URI") or "").strip() or None,
+            "scopes": SCOPES,
+            "error": type(exc).__name__,
+        }
+
+
 def create_oauth_flow(state=None):
-    if not CREDENTIALS_FILE.exists():
-        raise FileNotFoundError("credentials.json not found.")
+    client_config, _ = _load_oauth_client_config()
 
     redirect_uri = (os.getenv("GOOGLE_REDIRECT_URI") or "").strip()
     if not redirect_uri:
-        raise ValueError("GOOGLE_REDIRECT_URI is not configured.")
+        render_url = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+        if render_url:
+            redirect_uri = f"{render_url}/auth/google/callback"
+        else:
+            raise ValueError("GOOGLE_REDIRECT_URI is not configured.")
 
-    flow = Flow.from_client_secrets_file(
-        str(CREDENTIALS_FILE),
+    flow = Flow.from_client_config(
+        client_config,
         scopes=SCOPES,
         state=state,
         autogenerate_code_verifier=True,

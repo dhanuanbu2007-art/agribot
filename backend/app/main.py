@@ -540,10 +540,16 @@ def central_gmail_auth_callback(
         if state:
             oauth_data = consume_oauth_state(state)
             origin = oauth_data.get("return_origin") if oauth_data else None
+        reason = (
+            f"Google OAuth access was denied ({error}). Ensure {CENTRAL_GMAIL_SENDER} is added "
+            "as an OAuth Test User in Google Cloud Console and grant Gmail permissions."
+            if error == "access_denied"
+            else f"Google authorization failed ({error})."
+        )
         return _oauth_callback_response(
             origin,
-            {"central_gmail": "error", "reason": "Google authorization was denied."},
-            {"detail": "Google authorization was denied."},
+            {"central_gmail": "error", "reason": reason},
+            {"detail": reason},
             status_code=400,
         )
 

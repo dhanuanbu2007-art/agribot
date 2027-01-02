@@ -5,6 +5,7 @@ multilingual intent detection, RAG-grounded email generation, and confirmation f
 """
 
 import json
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -25,8 +26,10 @@ from backend.app.email_service import (
 )
 from backend.app.gmail_service import (
     CENTRAL_GMAIL_SENDER,
+    EXPECTED_GOOGLE_CLIENT_ID,
     GmailReauthRequiredError,
     get_gmail_service,
+    get_oauth_client_diagnostics,
 )
 from backend.app.main import app
 
@@ -34,8 +37,21 @@ from backend.app.main import app
 class TestCentralGmailService(unittest.TestCase):
     """Unit tests for central Gmail sender service and validation."""
 
-    def test_central_sender_is_fixed(self):
+    def test_central_sender_and_client_id_are_configured(self):
         self.assertEqual(CENTRAL_GMAIL_SENDER, "dhanuanbu0724@gmail.com")
+        self.assertEqual(
+            EXPECTED_GOOGLE_CLIENT_ID,
+            "925768617398-km7sisqcidjasjg53fm147tmvsuvlk7o.apps.googleusercontent.com",
+        )
+        with patch.dict(os.environ, {
+            "GOOGLE_CLIENT_ID": "925768617398-km7sisqcidjasjg53fm147tmvsuvlk7o.apps.googleusercontent.com",
+            "GOOGLE_CLIENT_SECRET": "dummy-secret-for-test",
+            "GOOGLE_REDIRECT_URI": "https://agriguide-backend-mzok.onrender.com/auth/google/callback",
+        }):
+            diag = get_oauth_client_diagnostics()
+            self.assertTrue(diag["configured"])
+            self.assertEqual(diag["source"], "env")
+            self.assertTrue(diag["client_id_matches_expected"])
 
     def test_validation_rejects_bad_recipient_and_crlf(self):
         with self.assertRaises(EmailValidationError):
@@ -280,6 +296,18 @@ class TestCentralGmailOAuthAndMultiUserEndpoints(unittest.TestCase):
             self.assertEqual(s_b.status_code, 200)
             self.assertEqual(s_b.json()["sender_email"], "dhanuanbu0724@gmail.com")
             self.assertEqual(mock_send.call_count, 2)
+
+    def test_oauth_callback_access_denied_redirects_with_clear_reason(self):
+        with patch("backend.app.main.consume_oauth_state", return_value={
+            "initiated_by_uid": "uid_admin",
+            "expected_email": "dhanuanbu0724@gmail.com",
+            "return_origin": "http://127.0.0.1:5173",
+            "code_verifier": "ver-1",
+        }):
+            res = self.client.get("/auth/google/callback?error=access_denied&state=state-1", follow_redirects=False)
+            self.assertEqual(res.status_code, 302)
+            self.assertIn("central_gmail=error", res.headers["location"])
+            self.assertIn("access_denied", res.headers["location"])
 
     def test_unauthenticated_requests_rejected_401(self):
         self.assertEqual(self.client.get("/email/health").status_code, 401)

@@ -22,8 +22,9 @@ from dotenv import load_dotenv
 
 from backend.app.gmail_service import (
     CENTRAL_GMAIL_SENDER,
-    CREDENTIALS_FILE,
     GmailReauthRequiredError,
+    get_oauth_client_diagnostics,
+    has_oauth_client_config,
     send_email as gmail_send_email,
 )
 from backend.app.gmail_storage import (
@@ -108,9 +109,10 @@ def validate_body(body: str) -> str:
 def get_email_config_status() -> dict[str, Any]:
     """Return safe, non-secret central Gmail sender configuration status."""
     issues = []
+    oauth_diag = get_oauth_client_diagnostics()
 
-    if not CREDENTIALS_FILE.exists():
-        issues.append("Google OAuth credentials.json is missing on the server.")
+    if not oauth_diag.get("configured"):
+        issues.append("Google OAuth client configuration (credentials.json or GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET) is missing on the server.")
     if not (os.getenv("GMAIL_TOKEN_ENCRYPTION_KEY") or "").strip():
         issues.append("GMAIL_TOKEN_ENCRYPTION_KEY is not configured.")
 
@@ -132,6 +134,7 @@ def get_email_config_status() -> dict[str, Any]:
         "provider": "gmail",
         "sender_email": CENTRAL_GMAIL_SENDER,
         "sender_name": "AgriGuide Assistant",
+        "oauth_client_id_matches": bool(oauth_diag.get("client_id_matches_expected")),
         "issues": issues,
     }
 
